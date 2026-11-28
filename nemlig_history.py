@@ -9,17 +9,22 @@ actually buy instead of guessing by price alone.
 Run it once (it can take a few minutes for years of orders); re-run with
 --resume later to pick up only new orders.
 
-Usage:
+Usage (bash):
     export NEMLIG_EMAIL="you@example.com"
     export NEMLIG_PASSWORD="your-password"
     python nemlig_history.py                      # full scan -> usual_buys.json
     python nemlig_history.py --resume             # only fetch orders not seen before
-    python nemlig_history.py --max-orders 50      # stop after 50 orders (quick test)
+    python nemlig_history.py --max-orders 5       # stop after 5 orders (quick test)
     python nemlig_history.py --out mybuys.json    # custom output path
 
 Credentials are read from NEMLIG_EMAIL / NEMLIG_PASSWORD and are never written
 to the output file. The output contains only product ids, names and your own
 purchase counts. Everything runs locally on your machine.
+
+Login follows the flow the nemlig website uses today (the same one handle-mcp
+uses): GET /webapi/Token (short Bearer token, ~5 min) -> GET /webapi/AntiForgery
+(XSRF token) -> POST /webapi/login (sets the .ASPXAUTH session cookie) -> fetch
+fresh tokens. The Bearer token is renewed automatically when it expires mid-scan.
 
 Dependencies:
     pip install requests
@@ -34,6 +39,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 
 import requests
@@ -43,66 +49,102 @@ NEMLIG_EMAIL    = os.environ.get("NEMLIG_EMAIL", "")
 NEMLIG_PASSWORD = os.environ.get("NEMLIG_PASSWORD", "")
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
-BASE            = "https://www.nemlig.com"
-ANTIFORGERY_URL = f"{BASE}/webapi/user/antiforgerytoken"
-TOKEN_URL       = f"{BASE}/webapi/user/token"
-LOGIN_URL       = f"{BASE}/webapi/user/login"
-ORDER_LIST_URL  = f"{BASE}/webapi/order/GetBasicOrderHistory"      # ?skip=&take=
-ORDER_DETAIL_URL = f"{BASE}/webapi/v2/order/GetOrderHistory"       # /{order_id}
+BASE             = "https://www.nemlig.com"
+TOKEN_URL        = f"{BASE}/webapi/Token"
+XSRF_URL         = f"{BASE}/webapi/AntiForgery"
+LOGIN_URL        = f"{BASE}/webapi/login"
+ORDER_LIST_URL   = f"{BASE}/webapi/order/GetBasicOrderHistory"   # ?skip=&take=
+ORDER_DETAIL_URL = f"{BASE}/webapi/v2/order/GetOrderHistory"     # /{order_id}
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Referer": BASE + "/",
-    "Origin":  BASE,
+# The site sends its app version on every call; override if nemlig starts
+# rejecting this one.
+APP_VERSION = os.environ.get("NEMLIG_APP_VERSION", "11.201.0")
+LOGIN_FLAGS = {
+    "CheckForExistingProducts": True, "DoMerge": True,
+    "AppInstalled": False, "SaveExistingBasket": False,
 }
 
-PAGE_SIZE = 48          # orders per page in the list endpoint
+PAGE_SIZE = 48          # orders requested per page in the list endpoint
 POLITE_DELAY = 0.25     # seconds between detail requests (be gentle on a private API)
 CHECKPOINT_EVERY = 10   # save progress every N newly-fetched orders
 
 
-# ── Auth (same 3-step flow as nemlig_unit_price.py) ────────────────────────────
-def login(email: str, password: str) -> requests.Session:
-    session = requests.Session()
-    session.headers.update(HEADERS)
+# ── Client ─────────────────────────────────────────────────────────────────────
+class Unauthorized(Exception):
+    pass
 
-    # Step 1: antiforgery token
-    try:
-        r = session.get(ANTIFORGERY_URL, timeout=15)
+
+class Nemlig:
+    """Minimal logged-in nemlig.com client."""
+
+    def __init__(self, email: str, password: str):
+        self.email, self.password = email, password
+        self.http = requests.Session()        # holds the .ASPXAUTH cookie
+        self.bearer = None
+        self.xsrf = None
+
+    def _headers(self) -> dict:
+        h = {
+            "Accept": "application/json, text/plain, */*",
+            "Device-Size": "desktop",
+            "Platform": "web",
+            "Version": APP_VERSION,
+            "X-Correlation-Id": str(uuid.uuid4()),
+            "Referer": BASE + "/",
+            "User-Agent": "Mozilla/5.0 (nemlig_history)",
+        }
+        if self.bearer:
+            h["Authorization"] = f"Bearer {self.bearer}"
+        if self.xsrf:
+            h["X-XSRF-TOKEN"] = self.xsrf
+        return h
+
+    def _send(self, method: str, url: str, **kwargs):
+        r = self.http.request(
+            method, url, headers=self._headers(), allow_redirects=False, timeout=20, **kwargs
+        )
+        if r.status_code == 401:
+            raise Unauthorized
+        if 300 <= r.status_code < 400:
+            where = r.headers.get("Location", "?")
+            raise RuntimeError(
+                f"nemlig redirected to {where} (queue or maintenance?) — try again later."
+            )
         r.raise_for_status()
-        af = r.json().get("antiForgeryToken") or r.json().get("token") or r.text.strip().strip('"')
-    except Exception as e:
-        sys.exit(f"Login step 1 (antiforgery) failed: {e}")
+        return r.json() if r.content else None
 
-    session.headers["X-XSRF-TOKEN"] = af
-    session.headers["RequestVerificationToken"] = af
+    def renew_token(self):
+        self.bearer = None
+        self.bearer = (self._send("GET", TOKEN_URL) or {})["access_token"]
+        self.xsrf = (self._send("GET", XSRF_URL) or {})["Value"]
 
-    # Step 2: bearer token
-    try:
-        r = session.post(TOKEN_URL, json={"username": email, "password": password}, timeout=15)
-        r.raise_for_status()
-        data = r.json()
-        bearer = data.get("access_token") or data.get("accessToken") or data.get("token")
-    except Exception as e:
-        body = getattr(r, "text", "")[:300] if "r" in dir() else ""
-        sys.exit(f"Login step 2 (token) failed: {e}\n{body}")
+    def login(self):
+        self.bearer = self.xsrf = None
+        try:
+            self.renew_token()
+            result = self._send(
+                "POST", LOGIN_URL,
+                json={"Username": self.email, "Password": self.password, **LOGIN_FLAGS},
+            )
+        except Unauthorized:
+            sys.exit("nemlig rejected the login — check NEMLIG_EMAIL / NEMLIG_PASSWORD.")
+        if not isinstance(result, dict) or "RedirectUrl" not in result:
+            sys.exit("nemlig login failed — check NEMLIG_EMAIL / NEMLIG_PASSWORD.")
+        self.renew_token()   # tokens change after login
 
-    if bearer:
-        session.headers["Authorization"] = f"Bearer {bearer}"
-
-    # Step 3: login (sets the session cookie)
-    try:
-        r = session.post(LOGIN_URL, json={"username": email, "password": password}, timeout=15)
-        r.raise_for_status()
-    except Exception as e:
-        body = getattr(r, "text", "")[:300] if "r" in dir() else ""
-        sys.exit(f"Login step 3 (login) failed: {e}\n{body}")
-
-    return session
+    def api(self, method: str, url: str, **kwargs):
+        """A logged-in call. The Bearer token lives ~5 min: on 401 renew it,
+        and if that is not enough, log in again."""
+        for renew in (self.renew_token, self.login, None):
+            try:
+                return self._send(method, url, **kwargs)
+            except Unauthorized:
+                if renew is None:
+                    sys.exit("nemlig keeps rejecting the session — try again later.")
+                try:
+                    renew()
+                except Unauthorized:
+                    continue
 
 
 # ── Helpers to read nemlig's (sometimes nested) JSON ───────────────────────────
@@ -137,30 +179,33 @@ def order_date_of(o: dict):
 
 
 # ── Fetch ──────────────────────────────────────────────────────────────────────
-def iter_order_summaries(session, max_orders=None):
-    """Yield order-summary dicts, paging with skip/take until exhausted."""
-    skip, seen = 0, 0
+def iter_order_summaries(client: Nemlig, max_orders=None):
+    """Yield order-summary dicts, paging with skip/take until exhausted.
+
+    Advances skip by however many orders actually came back (the server may cap
+    page size), and stops if a page brings no new orders (the server may ignore
+    skip) — so it can never loop forever."""
+    skip, seen_ids, yielded = 0, set(), 0
     while True:
-        r = session.get(ORDER_LIST_URL, params={"skip": skip, "take": PAGE_SIZE}, timeout=20)
-        r.raise_for_status()
-        page = _as_list(r.json())
+        data = client.api("GET", ORDER_LIST_URL, params={"skip": skip, "take": PAGE_SIZE})
+        page = _as_list(data)
         if not page:
             return
-        for o in page:
-            yield o
-            seen += 1
-            if max_orders and seen >= max_orders:
-                return
-        if len(page) < PAGE_SIZE:   # last (partial) page
+        new = [o for o in page if str(order_id_of(o)) not in seen_ids]
+        if not new:
             return
-        skip += PAGE_SIZE
+        for o in new:
+            seen_ids.add(str(order_id_of(o)))
+            yield o
+            yielded += 1
+            if max_orders and yielded >= max_orders:
+                return
+        skip += len(page)
 
 
-def fetch_order_lines(session, order_id):
+def fetch_order_lines(client: Nemlig, order_id):
     """Return the product line items of one order, defensively."""
-    r = session.get(f"{ORDER_DETAIL_URL}/{order_id}", timeout=20)
-    r.raise_for_status()
-    data = r.json()
+    data = client.api("GET", f"{ORDER_DETAIL_URL}/{order_id}") or {}
     lines = data.get("Lines") or data.get("lines") or data.get("OrderLines") or []
     out = []
     for ln in lines:
@@ -170,8 +215,8 @@ def fetch_order_lines(session, order_id):
         out.append({
             "id": str(pid),
             "name": _first(ln, "ProductName", "Name", "Title", "productName", default=""),
-            "quantity": _first(ln, "Quantity", "quantity", "Amount", default=0),
-            "price": _first(ln, "Amount", "Price", "LineTotal", "amount", default=None),
+            "quantity": _first(ln, "Quantity", "quantity", default=0),
+            "amount": _first(ln, "Amount", "Price", "LineTotal", "amount", default=None),
         })
     return out, data
 
@@ -183,7 +228,9 @@ def new_store():
         "orders_scanned": 0,
         "lines_scanned": 0,
         "scanned_order_ids": [],
-        "products": {},   # id -> {name, order_count, total_quantity, first_bought, last_bought, last_price}
+        # id -> {name, order_count, total_quantity, first_bought, last_bought, last_amount}
+        # last_amount is nemlig's "Amount" for the line (may be the line total).
+        "products": {},
     }
 
 
@@ -204,7 +251,7 @@ def add_order(store, order_id, order_date, lines):
                 "total_quantity": qty,
                 "first_bought": order_date,
                 "last_bought": order_date,
-                "last_price": ln["price"],
+                "last_amount": ln["amount"],
             }
         else:
             p["order_count"] += 1
@@ -213,7 +260,7 @@ def add_order(store, order_id, order_date, lines):
                 p["name"] = ln["name"]           # keep the most recent name
             if order_date and order_date > (p["last_bought"] or ""):
                 p["last_bought"] = order_date
-                p["last_price"] = ln["price"]
+                p["last_amount"] = ln["amount"]
             if order_date and (not p["first_bought"] or order_date < p["first_bought"]):
                 p["first_bought"] = order_date
 
@@ -253,21 +300,25 @@ def main():
         print(f"Resuming — {len(already)} orders already scanned.")
 
     print("Logging in to nemlig…")
-    session = login(NEMLIG_EMAIL, NEMLIG_PASSWORD)
+    client = Nemlig(NEMLIG_EMAIL, NEMLIG_PASSWORD)
+    try:
+        client.login()
+    except (requests.RequestException, RuntimeError, KeyError) as e:
+        sys.exit(f"Login failed: {e}")
     print("Logged in. Reading order list…")
 
     fetched = 0
     try:
-        for summary in iter_order_summaries(session, max_orders=args.max_orders):
+        for summary in iter_order_summaries(client, max_orders=args.max_orders):
             oid = order_id_of(summary)
-            if oid is None:
+            if oid is None or not str(oid).isdigit():
                 continue
             if str(oid) in already:
                 continue
             odate = order_date_of(summary)
             try:
-                lines, raw = fetch_order_lines(session, oid)
-            except requests.HTTPError as e:
+                lines, raw = fetch_order_lines(client, oid)
+            except (requests.RequestException, RuntimeError) as e:
                 print(f"  ! order {oid}: {e} — skipped")
                 continue
             if not lines:
@@ -281,6 +332,8 @@ def main():
             time.sleep(POLITE_DELAY)
     except KeyboardInterrupt:
         print("\nInterrupted — saving what we have…")
+    except (requests.RequestException, RuntimeError) as e:
+        print(f"\nStopped early: {e} — saving what we have…")
     finally:
         save(store, args.out)
 
