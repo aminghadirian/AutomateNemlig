@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "handle": {
+      "command": "uvx",
+      "args": ["handle-mcp@latest"]
+    }
+  }
+}
