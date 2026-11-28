@@ -37,6 +37,7 @@ your history; it never orders, pays, or changes anything.
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -174,8 +175,27 @@ def order_id_of(o: dict):
     return _first(o, "Id", "id", "OrderId", "OrderNumber", "Number", "number")
 
 
+def normalize_date(value) -> str:
+    """Turn nemlig's dates into sortable ISO 'YYYY-MM-DD'.
+
+    nemlig sends display text like '03/11-2026 kl. 09-12' (day/month-year);
+    ISO strings like '2026-11-03T09:00:00' are handled too. Anything else is
+    returned unchanged."""
+    s = str(value or "").strip()
+    m = re.match(r"(\d{1,2})/(\d{1,2})-(\d{4})", s)
+    if m:
+        day, month, year = m.groups()
+        return f"{year}-{int(month):02d}-{int(day):02d}"
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", s)
+    if m:
+        return m.group(0)
+    return s
+
+
 def order_date_of(o: dict):
-    return _first(o, "OrderDate", "orderDate", "Date", "date", "DeliveryDate", default="")
+    return normalize_date(
+        _first(o, "OrderDate", "orderDate", "Date", "date", "DeliveryDate", default="")
+    )
 
 
 # ── Fetch ──────────────────────────────────────────────────────────────────────
